@@ -1,7 +1,38 @@
+const loadStoredPredictions = () => {
+  try {
+    const stored = JSON.parse(localStorage.getItem("predictions"));
+    return Array.isArray(stored) ? stored : [];
+  } catch {
+    return [];
+  }
+};
+
+const refreshIcons = () => {
+  if (window.lucide && typeof window.lucide.createIcons === "function") {
+    window.lucide.createIcons();
+  }
+};
+
+const formatInputValue = (value, fractionDigits = 1) =>
+  value === null || value === undefined || value === ""
+    ? "Unknown"
+    : Number(value).toFixed(fractionDigits);
+
+const featureDescriptions = {
+  Pregnancies: "Nombre de grossesses antérieures renseigné.",
+  Glucose: "Mesure de la glycémie en mg/dL.",
+  BloodPressure: "Mesure de la pression artérielle en mmHg.",
+  SkinThickness: "Mesure de l’épaisseur cutanée en millimètres.",
+  Insulin: "Mesure du taux d’insuline en μU/mL.",
+  BMI: "Indice de masse corporelle, calculé à partir du poids et de la taille.",
+  DiabetesPedigreeFunction: "Indice numérique lié aux antécédents familiaux de diabète.",
+  Age: "Âge du patient en années."
+};
+
 //GLOBAL STATE 
 const appState = {
   role: "user",
-  predictions: JSON.parse(localStorage.getItem("predictions")) || [],
+  predictions: loadStoredPredictions(),
   currentPage: "predict",
   currentFilter: "all",
   searchQuery: "",
@@ -9,8 +40,8 @@ const appState = {
   lastFormData: null,
   charts: {},
   modelInfo: {
-    algorithm: "Random Forest",
-    accuracy: 0.7597,
+    algorithm: "Logistic Regression",
+    accuracy: null,
     version: "1.0.0",
     last_prediction: null
   }
@@ -39,7 +70,7 @@ const Toast = {
       </div>
     `;
     document.body.appendChild(toast);
-    lucide.createIcons();
+    refreshIcons();
     setTimeout(() => toast.remove(), duration);
   }
 };
@@ -56,9 +87,34 @@ const API = {
         body: JSON.stringify(formData)
       });
 
-      if (!response.ok) throw new Error("API request failed");
       const data = await response.json();
+      if (!response.ok) {
+        const detail = typeof data.detail === "string"
+          ? data.detail
+          : JSON.stringify(data.detail || `Request failed (${response.status})`);
+        throw new Error(detail);
+      }
       return { success: true, data };
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+  },
+
+  explain: async (formData) => {
+    try {
+      const response = await fetch(`${API.baseURL}/explain`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(formData)
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        const detail = typeof data.detail === "string"
+          ? data.detail
+          : JSON.stringify(data.detail || `Request failed (${response.status})`);
+        throw new Error(detail);
+      }
+      return { success: true, data: data.explanation };
     } catch (error) {
       return { success: false, error: error.message };
     }
@@ -73,7 +129,8 @@ const API = {
     } catch (error) {
       return { success: false, error: error.message };
     }
-  }
+  },
+
 };
 
 const getDisplayPredictions = () => {
@@ -95,7 +152,7 @@ const getDisplayPredictions = () => {
 //  VALIDATION 
 const Validator = {
   rules: {
-    Pregnancies: { min: 0, max: 17, label: "Pregnancies" },
+    Pregnancies: { min: 0, max: 17, label: "Pregnancies", integer: true },
     Glucose: { min: 44, max: 199, label: "Glucose (mg/dL)" },
     BloodPressure: { min: 24, max: 122, label: "Blood Pressure (mmHg)" },
     SkinThickness: { min: 7, max: 99, label: "Skin Thickness (mm)" },
@@ -106,21 +163,33 @@ const Validator = {
       max: 2.42,
       label: "Diabetes Pedigree Function"
     },
-    Age: { min: 21, max: 81, label: "Age (years)" }
+    Age: { min: 21, max: 81, label: "Age (years)", integer: true }
   },
 
   validate: (formData) => {
     const errors = {};
+    let providedValues = 0;
     for (const [key, value] of Object.entries(formData)) {
       const rule = Validator.rules[key];
       if (!rule) continue;
 
-      const num = parseFloat(value);
-      if (isNaN(num) || value === "") {
-        errors[key] = `${rule.label} is required`;
+      if (value === null || value === undefined || String(value).trim() === "") {
+        continue;
+      }
+
+      const num = Number(value);
+      if (!Number.isFinite(num)) {
+        errors[key] = `${rule.label} must be a number`;
+      } else if (rule.integer && !Number.isInteger(num)) {
+        errors[key] = `${rule.label} must be a whole number`;
       } else if (num < rule.min || num > rule.max) {
         errors[key] = `${rule.label} must be between ${rule.min} and ${rule.max}`;
+      } else {
+        providedValues += 1;
       }
+    }
+    if (providedValues === 0) {
+      errors._form = "Enter at least one known measurement to request an estimate.";
     }
     return { isValid: Object.keys(errors).length === 0, errors };
   }
@@ -172,9 +241,11 @@ const PredictionService = {
       p.prediction === 1 ? "Diabetic" : "Non-Diabetic",
       (p.probability * 100).toFixed(2) + "%",
       p.risk,
-      p.formData.Age,
-      p.formData.BMI.toFixed(1),
-      p.formData.Glucose
+      p.formData.Age ?? "",
+      p.formData.BMI === null || p.formData.BMI === undefined
+        ? ""
+        : formatInputValue(p.formData.BMI),
+      p.formData.Glucose ?? ""
     ]);
 
     const csv = [headers, ...rows]
@@ -211,7 +282,7 @@ const Components = {
         <div class="flex items-center gap-4">
           <button onclick="switchRole()" class="px-4 py-2 btn-secondary rounded-lg text-sm font-medium transition">
             <i data-lucide="${appState.role === "user" ? "shield" : "user"}" class="w-4 h-4 inline mr-2"></i>
-            ${appState.role === "user" ? "Admin View" : "User View"}
+            ${appState.role === "user" ? "Admin Demo" : "User View"}
           </button>
         </div>
       </div>
@@ -237,13 +308,18 @@ const Components = {
       <div class="card rounded-xl p-8 slide-up">
         <h2 class="text-2xl font-bold text-white mb-2">Patient Risk Assessment</h2>
         <p class="text-gray-400 mb-8">Enter patient health metrics for AI-powered diabetes risk prediction</p>
+        <div class="bg-blue-950 border border-blue-800 rounded-lg p-4 mb-5 text-sm text-blue-100" role="note">
+          This tool provides an estimate for educational use only. It is not a diagnosis and does not replace advice from a qualified healthcare professional.
+        </div>
+        <p class="text-sm text-gray-400 mb-6">Fields are optional. Leave unknown measurements blank; the model will impute them, which may affect the estimate.</p>
 
         <form id="predictionForm" onsubmit="handlePredict(event)">
+          <p id="form-error" class="text-red-400 text-sm mb-4" role="alert"></p>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
             ${Object.entries(Validator.rules).map(([field, rule]) => `
               <div>
-                <label class="block text-sm font-medium text-gray-300 mb-2">${rule.label}</label>
-                <input type="number" name="${field}" placeholder="Enter ${rule.label.toLowerCase()}" step="0.01"
+                <label for="${field}" class="block text-sm font-medium text-gray-300 mb-2">${rule.label}</label>
+                <input id="${field}" type="number" name="${field}" aria-describedby="error-${field}" placeholder="Enter ${rule.label.toLowerCase()}" min="${rule.min}" max="${rule.max}" step="${field === "Pregnancies" || field === "Age" ? "1" : "0.01"}"
                   class="input-field w-full px-4 py-2 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 transition" />
                 <p id="error-${field}" class="text-red-500 text-xs mt-1"></p>
               </div>
@@ -256,7 +332,7 @@ const Components = {
         </form>
       </div>
 
-      <div id="resultContainer"></div>
+      <div id="resultContainer" aria-live="polite"></div>
     </div>
   `,
 
@@ -279,7 +355,7 @@ const Components = {
           <div>
             <p class="text-gray-400 text-sm mb-2 font-semibold">PREDICTION</p>
             <p class="text-4xl font-bold text-white">${isPositive ? "Diabetic" : "Non-Diabetic"}</p>
-            <p class="text-xs text-gray-400 mt-2">${isPositive ? "High Risk" : "Low Risk"}</p>
+            <p class="text-xs text-gray-400 mt-2">Model classification at its configured threshold</p>
           </div>
 
           <div>
@@ -305,7 +381,7 @@ const Components = {
             <p class="text-gray-400 text-sm mb-4 font-semibold">PROBABILITY</p>
             <div class="flex flex-col items-center justify-center h-32">
               <p class="text-4xl font-bold text-blue-400">${(result.probability * 100).toFixed(1)}%</p>
-              <p class="text-xs text-gray-400 mt-2">Confidence score</p>
+            <p class="text-xs text-gray-400 mt-2">Estimated probability, not certainty</p>
             </div>
           </div>
         </div>
@@ -313,11 +389,23 @@ const Components = {
         <div class="bg-gray-800 rounded-lg p-6 mb-6">
           <p class="text-gray-400 text-sm mb-4 font-semibold">KEY METRICS</p>
           <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
-            <div><p class="text-gray-400">Age</p><p class="text-white font-semibold">${formData.Age}</p></div>
-            <div><p class="text-gray-400">BMI</p><p class="text-white font-semibold">${formData.BMI.toFixed(1)}</p></div>
-            <div><p class="text-gray-400">Glucose</p><p class="text-white font-semibold">${formData.Glucose} mg/dL</p></div>
-            <div><p class="text-gray-400">Blood Pressure</p><p class="text-white font-semibold">${formData.BloodPressure} mmHg</p></div>
+            <div><p class="text-gray-400">Age</p><p class="text-white font-semibold">${formatInputValue(formData.Age, 0)}</p></div>
+            <div><p class="text-gray-400">BMI</p><p class="text-white font-semibold">${formatInputValue(formData.BMI)}</p></div>
+            <div><p class="text-gray-400">Glucose</p><p class="text-white font-semibold">${formatInputValue(formData.Glucose)}${formData.Glucose === null ? "" : " mg/dL"}</p></div>
+            <div><p class="text-gray-400">Blood Pressure</p><p class="text-white font-semibold">${formatInputValue(formData.BloodPressure)}${formData.BloodPressure === null ? "" : " mmHg"}</p></div>
           </div>
+        </div>
+
+        <div class="bg-gray-800 border border-gray-700 rounded-lg p-4 mb-6 text-sm text-gray-300">
+          This estimate is not a medical diagnosis. Discuss health concerns and next steps with a healthcare professional.
+        </div>
+
+        <div class="mb-6">
+          <button id="explainButton" onclick="explainLastPrediction()" class="px-4 py-2 btn-secondary hover:bg-gray-600 text-white rounded-lg text-sm font-medium transition">
+            <i data-lucide="search" class="w-4 h-4 inline mr-2"></i>Expliquer les facteurs
+          </button>
+          <p class="text-xs text-gray-500 mt-2">Explanations describe model behavior, not causes of disease.</p>
+          <div id="explanationContainer" class="mt-4"></div>
         </div>
 
         <div class="flex gap-4">
@@ -341,7 +429,7 @@ const Components = {
 
     const searched = filtered.filter((p) =>
       p.risk.toLowerCase().includes(appState.searchQuery.toLowerCase()) ||
-      p.formData.Age.toString().includes(appState.searchQuery)
+      String(p.formData.Age ?? "").includes(appState.searchQuery)
     );
 
     return `
@@ -402,8 +490,8 @@ const Components = {
                       <td class="px-4 py-3">${p.prediction === 1 ? "Diabetic" : "Non-Diabetic"}</td>
                       <td class="px-4 py-3 font-semibold">${(p.probability * 100).toFixed(1)}%</td>
                       <td class="px-4 py-3"><span class="px-3 py-1 rounded-full text-xs font-medium ${p.risk.toLowerCase().includes("low") ? "bg-green-900 text-green-300" : (p.risk.toLowerCase().includes("medium") || p.risk.toLowerCase().includes("moderate")) ? "bg-orange-900 text-orange-300" : "bg-red-900 text-red-300"}">${p.risk}</span></td>
-                      <td class="px-4 py-3">${p.formData.Age}</td>
-                      <td class="px-4 py-3">${p.formData.BMI.toFixed(1)}</td>
+                      <td class="px-4 py-3">${formatInputValue(p.formData.Age, 0)}</td>
+                      <td class="px-4 py-3">${formatInputValue(p.formData.BMI)}</td>
                       <td class="px-4 py-3"><button onclick="deletePrediction(${p.id})" class="text-red-400 hover:text-red-300 transition"><i data-lucide="trash-2" class="w-4 h-4"></i></button></td>
                     </tr>
                   `).join("")}
@@ -419,21 +507,24 @@ const Components = {
   adminDashboard: () => {
     const displayPredictions = getDisplayPredictions();
     const totalPredictions = displayPredictions.length;
-    const diabeticCases = displayPredictions.filter((p) => p.prediction === 1).length;
+    const positiveCases = displayPredictions.filter((p) => p.prediction === 1).length;
     const avgProbability = totalPredictions > 0
       ? (displayPredictions.reduce((sum, p) => sum + p.probability, 0) / totalPredictions * 100).toFixed(1)
-      : 0;
+      : null;
     const latestPrediction = displayPredictions[0] || null;
 
     return `
       <div class="max-w-7xl mx-auto px-4">
+        <div class="bg-amber-950 border border-amber-800 rounded-lg p-4 mb-6 text-sm text-amber-100" role="note">
+          Admin demo only: this view is not protected by authentication. Statistics use this session's latest estimate and browser history; they are not population-level data.
+        </div>
         <div class="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
           <div class="card rounded-xl p-6 slide-up">
             <div class="flex items-center justify-between">
               <div>
-                <p class="text-gray-400 text-sm mb-2">Total Predictions</p>
+                <p class="text-gray-400 text-sm mb-2">Displayed Estimates</p>
                 <p class="text-4xl font-bold text-white">${totalPredictions}</p>
-                <p class="text-xs text-blue-400 mt-2">+${Math.floor(Math.max(1, totalPredictions * 0.15))} this month</p>
+                <p class="text-xs text-blue-400 mt-2">Current result plus local history</p>
               </div>
               <i data-lucide="activity" class="w-12 h-12 text-blue-500 opacity-20"></i>
             </div>
@@ -442,9 +533,9 @@ const Components = {
           <div class="card rounded-xl p-6 slide-up" style="animation-delay: 0.1s;">
             <div class="flex items-center justify-between">
               <div>
-                <p class="text-gray-400 text-sm mb-2">Diabetic Cases</p>
-                <p class="text-4xl font-bold text-red-400">${diabeticCases}</p>
-                <p class="text-xs text-gray-400 mt-2">${totalPredictions > 0 ? ((diabeticCases / totalPredictions) * 100).toFixed(1) : 0}% of total</p>
+                <p class="text-gray-400 text-sm mb-2">Positive Predictions</p>
+                <p class="text-4xl font-bold text-red-400">${positiveCases}</p>
+                <p class="text-xs text-gray-400 mt-2">${totalPredictions > 0 ? `${((positiveCases / totalPredictions) * 100).toFixed(1)}% of displayed results` : "No local estimates yet"}</p>
               </div>
               <i data-lucide="alert-circle" class="w-12 h-12 text-red-500 opacity-20"></i>
             </div>
@@ -453,9 +544,9 @@ const Components = {
           <div class="card rounded-xl p-6 slide-up" style="animation-delay: 0.2s;">
             <div class="flex items-center justify-between">
               <div>
-                <p class="text-gray-400 text-sm mb-2">Avg Risk Probability</p>
-                <p class="text-4xl font-bold text-orange-400">${avgProbability}%</p>
-                <p class="text-xs text-gray-400 mt-2">Model accuracy indicator</p>
+                <p class="text-gray-400 text-sm mb-2">Mean Estimated Probability</p>
+                <p class="text-4xl font-bold text-orange-400">${avgProbability === null ? "—" : `${avgProbability}%`}</p>
+                <p class="text-xs text-gray-400 mt-2">${avgProbability === null ? "No local estimates yet" : "Not a model accuracy metric"}</p>
               </div>
               <i data-lucide="trending-up" class="w-12 h-12 text-orange-500 opacity-20"></i>
             </div>
@@ -464,25 +555,25 @@ const Components = {
           <div class="card rounded-xl p-6 slide-up" style="animation-delay: 0.3s;">
             <div class="flex items-center justify-between">
               <div>
-                <p class="text-gray-400 text-sm mb-2">Dataset Used</p>
-                <p class="text-4xl font-bold text-green-400">768</p>
-                <p class="text-xs text-gray-400 mt-2">Pima Indians dataset</p>
+                <p class="text-gray-400 text-sm mb-2">Loaded Model</p>
+                <p class="text-xl font-bold text-green-400">${appState.modelInfo.algorithm}</p>
+                <p class="text-xs text-gray-400 mt-2">Version ${appState.modelInfo.version}</p>
               </div>
-              <i data-lucide="database" class="w-12 h-12 text-green-500 opacity-20"></i>
+              <i data-lucide="brain" class="w-12 h-12 text-green-500 opacity-20"></i>
             </div>
           </div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
           <div class="card rounded-xl p-6 slide-up" style="animation-delay: 0.4s;">
-            <h3 class="text-lg font-bold text-white mb-4">Risk Distribution</h3>
+            <h3 class="text-lg font-bold text-white mb-4">Estimated Risk Levels in Local History</h3>
             <div class="chart-container">
               <canvas id="riskChart"></canvas>
             </div>
           </div>
 
           <div class="card rounded-xl p-6 slide-up" style="animation-delay: 0.5s;">
-            <h3 class="text-lg font-bold text-white mb-4">Prediction Status</h3>
+            <h3 class="text-lg font-bold text-white mb-4">Model Classifications in Local History</h3>
             <div class="chart-container">
               <canvas id="predictionChart"></canvas>
             </div>
@@ -495,7 +586,7 @@ const Components = {
             <div class="border-l-2 border-blue-500 pl-4">
               <p class="text-gray-400 text-sm mb-2">Model Version</p>
               <p class="text-xl font-semibold text-white">${appState.modelInfo.version}</p>
-              <p class="text-xs text-gray-400 mt-1">Production - ${appState.modelInfo.algorithm}</p>
+              <p class="text-xs text-gray-400 mt-1">Loaded model - ${appState.modelInfo.algorithm}</p>
             </div>
             <div class="border-l-2 border-green-500 pl-4">
               <p class="text-gray-400 text-sm mb-2">Last Prediction</p>
@@ -505,7 +596,7 @@ const Components = {
             <div class="border-l-2 border-purple-500 pl-4">
               <p class="text-gray-400 text-sm mb-2">Algorithm & Accuracy</p>
               <p class="text-xl font-semibold text-white">${appState.modelInfo.algorithm}</p>
-              <p class="text-xs text-gray-400 mt-1">${(appState.modelInfo.accuracy * 100).toFixed(2)}% accuracy on test set</p>
+              <p class="text-xs text-gray-400 mt-1">${appState.modelInfo.accuracy === null ? "Accuracy available in evaluation report" : `${(appState.modelInfo.accuracy * 100).toFixed(2)}% accuracy on test set`}</p>
             </div>
           </div>
         </div>
@@ -531,7 +622,7 @@ const render = () => {
 
   content += "</main>";
   app.innerHTML = content;
-  lucide.createIcons();
+  refreshIcons();
 
   if (appState.currentPage === "admin" && appState.role === "admin") {
     setTimeout(initCharts, 100);
@@ -540,6 +631,10 @@ const render = () => {
 
 //  CHART INITIALIZATION 
 const initCharts = () => {
+  if (typeof window.Chart !== "function") {
+    return;
+  }
+
   const displayPredictions = getDisplayPredictions();
   const riskCounts = {
     low: displayPredictions.filter((p) => p.risk.toLowerCase().includes("low")).length,
@@ -553,7 +648,7 @@ const initCharts = () => {
   const riskCtx = document.getElementById("riskChart");
   if (riskCtx) {
     if (appState.charts.risk) appState.charts.risk.destroy();
-    appState.charts.risk = new Chart(riskCtx, {
+    appState.charts.risk = new window.Chart(riskCtx, {
       type: "doughnut",
       data: {
         labels: ["Low Risk", "Medium Risk", "High Risk"],
@@ -577,7 +672,7 @@ const initCharts = () => {
   const predCtx = document.getElementById("predictionChart");
   if (predCtx) {
     if (appState.charts.prediction) appState.charts.prediction.destroy();
-    appState.charts.prediction = new Chart(predCtx, {
+    appState.charts.prediction = new window.Chart(predCtx, {
       type: "bar",
       data: {
         labels: ["Diabetic", "Non-Diabetic"],
@@ -610,6 +705,8 @@ const handlePredict = async (e) => {
   e.preventDefault();
   const form = e.target;
   const formData = {};
+  const formError = document.getElementById("form-error");
+  if (formError) formError.textContent = "";
 
   for (const [key] of Object.entries(Validator.rules)) {
     formData[key] = form.elements[key].value;
@@ -624,14 +721,18 @@ const handlePredict = async (e) => {
 
   if (!validation.isValid) {
     Object.entries(validation.errors).forEach(([key, error]) => {
-      const errorEl = document.getElementById(`error-${key}`);
+      const errorEl = key === "_form"
+        ? formError
+        : document.getElementById(`error-${key}`);
       if (errorEl) errorEl.textContent = error;
     });
     return;
   }
 
   for (const key in formData) {
-    formData[key] = parseFloat(formData[key]);
+    formData[key] = formData[key].trim() === ""
+      ? null
+      : Number(formData[key]);
   }
 
   const btn = form.querySelector('button[type="submit"]');
@@ -645,15 +746,119 @@ const handlePredict = async (e) => {
     appState.lastPrediction = result.data;
     appState.lastFormData = formData;
     resultContainer.innerHTML = Components.resultCard(result.data, formData);
-    lucide.createIcons();
+    refreshIcons();
     Toast.show("Prediction successful", "success");
   } else {
-    Toast.show("Error: Failed to connect to API. Ensure backend is running.", "error");
+    Toast.show(`Prediction failed: ${result.error}`, "error", 5000);
   }
 
   btn.disabled = false;
   btn.innerHTML = '<i data-lucide="zap" class="w-5 h-5 inline mr-2"></i>Predict Risk';
-  lucide.createIcons();
+  refreshIcons();
+};
+
+const explainLastPrediction = async () => {
+  const panel = document.getElementById("explanationContainer");
+  const button = document.getElementById("explainButton");
+  if (!panel || !button || !appState.lastFormData) return;
+
+  button.disabled = true;
+  button.textContent = "Calcul de l’explication...";
+  panel.textContent = "Analyse des facteurs utilisés par le modèle...";
+
+  const result = await API.explain(appState.lastFormData);
+  if (!result.success) {
+    panel.textContent = `Explication indisponible : ${result.error}`;
+  } else {
+    const explanation = result.data;
+    const card = document.createElement("div");
+    card.className = "card rounded-lg p-5";
+
+    const heading = document.createElement("h3");
+    heading.className = "text-white text-lg font-semibold mb-3";
+    heading.textContent = "Comprendre cette estimation";
+
+    const isPositive = explanation.probability >= explanation.threshold;
+    const summary = document.createElement("p");
+    summary.className = "text-gray-200 text-sm leading-6 mb-4";
+    summary.textContent =
+      `Le modèle estime une probabilité de ${(explanation.probability * 100).toFixed(1)} %, ` +
+      `avec un seuil de classification de ${(explanation.threshold * 100).toFixed(1)} %. ` +
+      `Comme la probabilité ${isPositive ? "atteint ou dépasse" : "reste sous"} le seuil, ` +
+      `la sortie du modèle est « ${isPositive ? "Diabetic" : "Non-Diabetic"} ». ` +
+      "Cette sortie est une estimation statistique, pas un diagnostic.";
+
+    const method = document.createElement("p");
+    method.className = "text-gray-400 text-sm leading-6 mb-4";
+    method.textContent =
+      "Les facteurs ci-dessous sont les cinq contributions SHAP les plus importantes pour cette estimation, classées par ampleur. " +
+      (explanation.scale === "log-odds"
+        ? "Leur valeur est exprimée en log-odds : ce n’est pas un pourcentage. Un signe positif pousse le score du modèle vers la sortie « Diabetic »; un signe négatif l’en éloigne."
+        : "Leur valeur est exprimée en points de probabilité. Un signe positif augmente la probabilité estimée par le modèle; un signe négatif la diminue.");
+
+    const list = document.createElement("ul");
+    list.className = "space-y-3";
+    const largestImpact = Math.max(
+      ...explanation.factors.map((factor) => Math.abs(factor.impact)),
+      Number.EPSILON
+    );
+
+    explanation.factors.forEach((factor, index) => {
+      const label = Validator.rules[factor.feature]?.label || factor.feature;
+      const item = document.createElement("li");
+      item.className = "rounded-lg border border-gray-700 bg-gray-800 p-4";
+
+      const title = document.createElement("h4");
+      title.className = "text-white font-semibold";
+      title.textContent = `${index + 1}. ${label}`;
+
+      const description = document.createElement("p");
+      description.className = "text-gray-400 text-sm mt-1";
+      description.textContent = featureDescriptions[factor.feature] || "Mesure fournie au modèle.";
+
+      const inputValue = factor.value === null
+        ? "Non renseignée : le modèle a utilisé la médiane apprise pendant l’entraînement."
+        : `Valeur fournie : ${formatInputValue(factor.value, 2)}.`;
+      const input = document.createElement("p");
+      input.className = "text-gray-300 text-sm mt-2";
+      input.textContent = inputValue;
+
+      const direction = factor.impact >= 0
+        ? "Oriente le score vers la sortie « Diabetic »."
+        : "Oriente le score à l’opposé de la sortie « Diabetic ».";
+      const impact = document.createElement("p");
+      impact.className = "text-sm mt-2";
+      impact.classList.add(factor.impact >= 0 ? "text-orange-300" : "text-cyan-300");
+      const impactValue = explanation.scale === "log-odds"
+        ? `${factor.impact >= 0 ? "+" : "−"}${Math.abs(factor.impact).toFixed(3)} log-odds`
+        : `${factor.impact >= 0 ? "+" : "−"}${(Math.abs(factor.impact) * 100).toFixed(2)} points de probabilité`;
+      impact.textContent = `${direction} Contribution : ${impactValue}.`;
+
+      const barTrack = document.createElement("div");
+      barTrack.className = "h-2 rounded-full bg-gray-700 mt-3";
+      barTrack.setAttribute("aria-hidden", "true");
+      const bar = document.createElement("div");
+      bar.className = `h-2 rounded-full ${factor.impact >= 0 ? "bg-orange-400" : "bg-cyan-400"}`;
+      bar.style.width = `${(Math.abs(factor.impact) / largestImpact) * 100}%`;
+      barTrack.appendChild(bar);
+
+      item.append(title, description, input, impact, barTrack);
+      list.appendChild(item);
+    });
+
+    const caution = document.createElement("p");
+    caution.className = "text-gray-400 text-xs leading-5 mt-4";
+    caution.textContent =
+      "La barre compare uniquement l’ampleur des facteurs affichés; elle ne représente pas un pourcentage de risque. " +
+      "Ces contributions décrivent les calculs du modèle, pas des causes médicales. Pour toute question de santé, consultez un professionnel.";
+
+    card.append(heading, summary, method, list, caution);
+    panel.replaceChildren(card);
+  }
+
+  button.disabled = false;
+  button.innerHTML = '<i data-lucide="search" class="w-4 h-4 inline mr-2"></i>Expliquer les facteurs';
+  refreshIcons();
 };
 
 const savePredictionAndRefresh = () => {
@@ -703,6 +908,7 @@ const switchRole = () => {
 
 window.PredictionService = PredictionService;
 window.handlePredict = handlePredict;
+window.explainLastPrediction = explainLastPrediction;
 window.savePredictionAndRefresh = savePredictionAndRefresh;
 window.deletePrediction = deletePrediction;
 window.clearHistoryModal = clearHistoryModal;
@@ -713,12 +919,14 @@ window.switchRole = switchRole;
 
 //  INITIALIZATION 
 const initializeApp = async () => {
+  render();
+
   // Fetch real model info from backend
   const modelInfoResult = await API.getModelInfo();
   if (modelInfoResult.success) {
     appState.modelInfo = modelInfoResult.data;
+    render();
   }
-  render();
 };
 
 initializeApp();

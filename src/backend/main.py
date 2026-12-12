@@ -1,21 +1,20 @@
 import sys
 import os
-
 DEBUG = os.getenv("DEBUG", "False").lower() == "true"
 
 BASE_DIR = os.path.dirname(os.path.dirname(__file__))
 sys.path.append(BASE_DIR)
 
+import secrets
 from fastapi import FastAPI, HTTPException
+from fastapi import Header
+from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 load_dotenv()
-MODEL_PATH = os.getenv("MODEL_PATH")
-SCALER_PATH = os.getenv("SCALER_PATH")
-IMPUTER_PATH = os.getenv("IMPUTER_PATH")
-
 from pydantic import BaseModel
+from typing import Optional
+from models.sma_predict import SMAPredictor
 from models.predict import DiabetesPredictor
-from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI(
     title="AI Diabetes Prediction API",
@@ -39,22 +38,20 @@ print("API started successfully")
 # =========================
 predictor = DiabetesPredictor()
 predictor.load_model()
-predictor.load_scaler()
-predictor.load_imputer()
 
 
 # =========================
 # SCHEMA
 # =========================
 class PatientData(BaseModel):
-    Pregnancies: int
-    Glucose: float
-    BloodPressure: float
-    SkinThickness: float
-    Insulin: float
-    BMI: float
-    DiabetesPedigreeFunction: float
-    Age: int
+    Pregnancies: Optional[int] = None
+    Glucose: Optional[float] = None
+    BloodPressure: Optional[float] = None
+    SkinThickness: Optional[float] = None
+    Insulin: Optional[float] = None
+    BMI: Optional[float] = None
+    DiabetesPedigreeFunction: Optional[float] = None
+    Age: Optional[int] = None
 
 
 # =========================
@@ -72,7 +69,7 @@ def read_root():
 @app.post("/predict")
 def predict_diabetes(patient: PatientData):
     try:
-        data = patient.dict()
+        data = patient.model_dump()
 
         prediction, probability = predictor.predict(data)
         interpretation = predictor.interpret_result(prediction, probability)
@@ -84,8 +81,24 @@ def predict_diabetes(patient: PatientData):
             "status": "success"
         }
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except (TypeError, RuntimeError) as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@app.post("/explain")
+def explain_prediction(patient: PatientData):
+    try:
+        explanation = predictor.explain(patient.model_dump())
+        return {
+            "status": "success",
+            "explanation": explanation,
+        }
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except (TypeError, RuntimeError) as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 @app.get("/health")
@@ -105,6 +118,5 @@ def get_model_info():
             "status": "success",
             "model_info": model_info
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    
+    except (TypeError, ValueError, RuntimeError) as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
